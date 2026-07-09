@@ -1,0 +1,964 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Vinculación de la Estrategia de País con la Cartera — Panamá</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js">
+/* ============================================================
+   CARGA DE CSV — el usuario sube el output del agente y se redibuja.
+   Columnas esperadas: project,oe_id,oe_text,er_slot,logical_connection,
+                       related_er,feasibility,alignment,reasoning
+   ============================================================ */
+function parseCSV(text){
+  // Parser que respeta comillas dobles y saltos internos
+  const rows=[]; let i=0, field='', row=[], inQ=false;
+  text=text.replace(/\r\n/g,'\n').replace(/\r/g,'\n');
+  while(i<text.length){
+    const c=text[i];
+    if(inQ){
+      if(c==='"'){ if(text[i+1]==='"'){ field+='"'; i+=2; continue; } inQ=false; i++; continue; }
+      field+=c; i++; continue;
+    } else {
+      if(c==='"'){ inQ=true; i++; continue; }
+      if(c===','){ row.push(field); field=''; i++; continue; }
+      if(c==='\n'){ row.push(field); rows.push(row); row=[]; field=''; i++; continue; }
+      field+=c; i++; continue;
+    }
+  }
+  if(field.length||row.length){ row.push(field); rows.push(row); }
+  return rows.filter(r=>r.length>1 || (r.length===1 && r[0].trim()!==''));
+}
+
+function inferType(op){ return /-T/i.test(op)?"B":"A"; }
+
+function csvToRows(text){
+  const parsed=parseCSV(text);
+  if(parsed.length<2) return [];
+  const header=parsed[0].map(h=>h.trim().toLowerCase());
+  const idx=name=>header.indexOf(name);
+  const iProj=idx("project"), iOe=idx("oe_id"), iOeT=idx("oe_text"),
+        iConn=idx("logical_connection"), iEr=idx("related_er"),
+        iFeas=idx("feasibility"), iAlign=idx("alignment"), iReason=idx("reasoning");
+  const out=[];
+  for(let k=1;k<parsed.length;k++){
+    const r=parsed[k]; if(!r[iProj]||r[iProj].trim()==='') continue;
+    const op=r[iProj].trim();
+    const conn=(r[iConn]||"").trim().toUpperCase();
+    let align=(iAlign>=0?r[iAlign]:"").trim();
+    // normalizar capitalización
+    const capital=s=>s?s.charAt(0).toUpperCase()+s.slice(1).toLowerCase():s;
+    align=capital(align);
+    let feas=capital((iFeas>=0?r[iFeas]:"").trim());
+    // TC sin alignment pero con conexión -> Weak
+    if(conn==="YES" && (!align||align==="")) align="Weak";
+    if(conn==="NO") align="None";
+    out.push({
+      op, op_type:inferType(op),
+      oe_id:(r[iOe]||"OE1").trim(),
+      oe:(iOeT>=0?r[iOeT]:"").trim(),
+      er:canonicalER(iEr>=0?r[iEr]:"None"),
+      conn:conn||"NO",
+      feas, align,
+      reasoning:(iReason>=0?r[iReason]:"").trim()
+    });
+  }
+  return out;
+}
+
+/* (Carga por CSV desactivada: los datos se embeben directamente en ROWS.) */
+
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#e6f2fb;--panel:#d5e8f5;--ink:#1a2238;--muted:#5d6b85;--line:#bcd4e6;
+    --strong:#1f4f8a;      /* azul oscuro: alineación fuerte */
+    --weak:#7fb2e5;        /* azul claro: alineación débil */
+    --none:#c9d2de;        /* gris: sin alineación */
+    --accent:#1f4f8a;
+    --font:"Montserrat",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font-family:var(--font);}
+  header{padding:24px 36px 14px;border-bottom:1px solid var(--line);background:#d5e8f5;}
+  h1{font-size:23px;margin:0 0 5px;font-weight:600;color:var(--ink);}
+  .sub{font-size:12.5px;color:var(--muted);line-height:1.5;max-width:1180px;font-weight:400;}
+  .loadbar{margin:14px 36px 0;display:flex;align-items:center;gap:14px;flex-wrap:wrap;}
+  .loadbtn{background:var(--accent);color:#fff;padding:9px 18px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;font-family:var(--font);transition:background .15s;}
+  .loadbtn:hover{background:#163a66;}
+  .resumen-actions{margin:16px 36px 0;display:flex;gap:12px;align-items:center;flex-wrap:wrap;}
+  .loadbtn.secundario{background:#fff;color:var(--accent);border:1.5px solid var(--accent);}
+  .loadbtn.secundario:hover{background:#eaf3fb;}
+  table.resumen-table .er-cell{max-width:340px;}
+  table.resumen-table .op-codes{font-size:10.5px;color:var(--muted);}
+  .pilar-row td{background:#1f4f8a !important;color:#fff;font-weight:700;font-size:11px;text-transform:uppercase;letter-spacing:.5px;}
+  #loadstatus{font-size:12px;color:var(--muted);font-style:italic;}
+  .stats{display:flex;gap:28px;flex-wrap:wrap;margin:14px 36px 4px;}
+  .stat .n{font-size:26px;font-weight:700;color:var(--ink);}
+  .stat .l{font-size:10.5px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;font-weight:500;}
+  .legend{display:flex;gap:20px;flex-wrap:wrap;align-items:center;margin:10px 36px 4px;font-size:12px;color:var(--muted);font-weight:400;}
+  .legend .grp{display:flex;gap:8px;align-items:center;}
+  .legend .sw{width:26px;height:0;border-top-width:3px;border-top-style:solid;}
+  .legend .dot{width:12px;height:12px;border-radius:50%;}
+  svg{display:block;width:100%;background:transparent;font-family:var(--font);}
+  .node-label{font-size:11px;fill:var(--ink);cursor:default;font-weight:500;}
+  .oe-circle-label{font-size:9px;fill:#fff;font-weight:700;pointer-events:none;}
+  .node-rect{cursor:pointer;}
+  .link{fill:none;transition:opacity .18s;}
+  .dim{opacity:.06 !important;}
+  .pilar-label{font-size:11.5px;font-weight:700;letter-spacing:.3px;}
+  .colhead{font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:1.1px;fill:var(--accent);}
+  .tip{position:fixed;pointer-events:none;background:#1a2238;border:1px solid var(--line);border-radius:8px;padding:11px 14px;font-size:12px;color:#fff;max-width:440px;opacity:0;transition:opacity .12s;box-shadow:0 8px 26px rgba(0,0,0,.25);z-index:9;font-weight:400;line-height:1.45;}
+  footer{padding:14px 36px 30px;font-size:10.5px;color:var(--muted);border-top:1px solid var(--line);font-weight:400;}
+  .tabs{display:flex;gap:4px;margin:14px 36px 0;border-bottom:2px solid var(--line);}
+  .tab{padding:9px 20px;font-size:12.5px;font-weight:600;color:var(--muted);cursor:pointer;border:2px solid transparent;border-bottom:none;border-radius:8px 8px 0 0;background:transparent;transition:all .15s;font-family:var(--font);}
+  .tab:hover{color:var(--ink);background:rgba(31,79,138,.05);}
+  .tab.active{color:var(--accent);background:#fff;border-color:var(--line);border-bottom:2px solid #fff;margin-bottom:-2px;}
+  .tab-content{display:none;}
+  .tab-content.active{display:block;}
+  .tab-intro{margin:12px 36px 0;font-size:12px;color:var(--muted);font-style:italic;}
+  .align-table-wrap{margin:14px 36px 30px;overflow-x:auto;}
+  table.align-table{border-collapse:collapse;width:100%;font-size:11.5px;background:#fff;}
+  table.align-table th{background:var(--accent);color:#fff;font-weight:600;text-align:left;padding:8px 10px;border:1px solid #15375f;position:sticky;top:0;}
+  table.align-table td{padding:7px 10px;border:1px solid var(--line);vertical-align:top;line-height:1.4;color:var(--ink);}
+  table.align-table tr:nth-child(even) td{background:#f7fafd;}
+  .badge{display:inline-block;padding:3px 9px;border-radius:10px;font-size:10.5px;font-weight:700;white-space:nowrap;}
+  .badge.strong{background:#1f4f8a;color:#fff;}
+  .badge.weak{background:#d3e6f8;color:#1f4f8a;}
+  .badge.none{background:#f2f2f2;color:#888;}
+  .col-op{font-weight:700;white-space:nowrap;}
+  .col-num{text-align:center;font-weight:600;}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="page-title">Vinculación de la Estrategia de País con la Cartera — Panamá</h1>
+  <div class="sub">Cada operación se despliega en sus <strong>Resultados Esperados de la operación (RE)</strong>, que se vinculan con los <strong>Resultados Esperados de la estrategia (ER)</strong>, agrupados por Objetivo Estratégico y Pilar. Las líneas indican el grado de alineación.</div>
+</header>
+
+<div class="stats" id="stats"></div>
+
+<div class="tabs">
+  <button class="tab active" data-tab="A" onclick="switchTab('A')">Operaciones</button>
+  <button class="tab" data-tab="B" onclick="switchTab('B')">Cooperaciones Técnicas </button>
+  <button class="tab" data-tab="resumen" onclick="switchTab('resumen')">Resumen por ER</button>
+  <button class="tab" data-tab="agregada" onclick="switchTab('agregada')">Alineación agregada</button>
+  <button class="tab" data-tab="tabla" onclick="switchTab('tabla')">Tabla completa</button>
+</div>
+
+<div class="legend" id="legend">
+  <div class="grp"><span style="font-weight:700;color:var(--ink)">Alineación:</span></div>
+  <div class="grp"><span class="sw" style="border-top-color:var(--strong)"></span> Fuerte (Strong)</div>
+  <div class="grp"><span class="sw" style="border-top-color:var(--weak);border-top-style:dashed"></span> Débil (Weak)</div>
+  <div class="grp"><span class="dot" style="background:var(--none)"></span> Operación / RE sin alineación</div>
+</div>
+
+<div class="tab-content active" id="tab-A">
+  <div class="tab-intro">Operaciones regulares (préstamos, garantías, grants). Pase el cursor sobre los círculos (RE) para ver el objetivo específico, y sobre las líneas para ver la justificación.</div>
+  <svg id="chart-A"></svg>
+</div>
+<div class="tab-content" id="tab-B">
+  <div class="tab-intro">Cooperaciones Técnicas. Su alineación, cuando existe, es de alcance acotado.</div>
+  <svg id="chart-B"></svg>
+</div>
+<div class="tab-content" id="tab-resumen">
+  <div class="resumen-actions">
+    <button class="loadbtn" onclick="descargarResumenCSV()">⬇ Descargar tabla (CSV para Excel)</button>
+    <button class="loadbtn secundario" onclick="copiarResumen()">📋 Copiar tabla</button>
+    <span id="copystatus" style="font-size:12px;color:var(--muted);font-style:italic;"></span>
+  </div>
+  <div class="align-table-wrap" id="resumen-table-wrap"></div>
+  <h2 style="margin:26px 36px 0;font-size:14.5px;font-weight:600;color:var(--ink);">Operaciones sin alineación con la estrategia</h2>
+  <div class="tab-intro">Operaciones cuya clasificación no arrojó ninguna vinculación con un Resultado Esperado de la estrategia (todas sus filas con conexión lógica = NO).</div>
+  <div class="align-table-wrap" id="noalin-table-wrap"></div>
+</div>
+<div class="tab-content" id="tab-agregada">
+  <div class="resumen-actions">
+    <button class="loadbtn" onclick="descargarAgregadaCSV()">⬇ Descargar (CSV para Excel)</button>
+    <button class="loadbtn secundario" onclick="copiarTabla('#agregada-table-wrap table','copystatus2')">📋 Copiar tabla</button>
+    <span id="copystatus2" style="font-size:12px;color:var(--muted);font-style:italic;"></span>
+  </div>
+  <div class="tab-intro">Calificación de cada Resultado Esperado de la estrategia según sus operaciones alineadas: <strong>Fuerte</strong> si el 51% o más de las alineadas son de alineación fuerte; <strong>Débil</strong> si predomina la alineación débil; <strong>Sin cobertura</strong> si no hay operaciones alineadas. (Las Cooperaciones Técnicas no se consideran en esta calificación.)</div>
+  <div class="align-table-wrap" id="agregada-table-wrap"></div>
+</div>
+<div class="tab-content" id="tab-tabla">
+  <div class="resumen-actions">
+    <button class="loadbtn secundario" onclick="copiarTabla('#align-table-wrap table','copystatus3')">📋 Copiar tabla</button>
+    <span id="copystatus3" style="font-size:12px;color:var(--muted);font-style:italic;"></span>
+  </div>
+  <div class="align-table-wrap" id="align-table-wrap"></div>
+</div>
+
+<div class="tip" id="tip"></div>
+<footer>Fuente: ejercicio de clasificación de alineación de la cartera con los Resultados Esperados de la estrategia de país. RE = Resultado Esperado de la operación (objetivo específico). ER = Resultado Esperado de la estrategia.</footer>
+
+<script>
+/* ============================================================
+   PARTE 1 — ESTRUCTURA DE LA ESTRATEGIA (fija para DR).
+   Jerarquía: Pilar (área estratégica) › Objetivo Estratégico › ER.
+   Si algún día cambia la estrategia del país, se edita acá.
+   ============================================================ */
+/* ============================================================
+   PARTE 1 — ESTRUCTURA DE LA ESTRATEGIA DEL PAÍS
+   Jerarquía: Pilar (área estratégica) › Objetivo Estratégico › ER.
+
+   ⚠️ AL CAMBIAR DE PAÍS, LEER ESTO:
+   1. Copiá el texto de cada ER EXACTAMENTE como se le pasa al agente
+      de clasificación: mismo IDIOMA y misma REDACCIÓN que ve el agente.
+      NO transcribas desde una matriz traducida (p. ej. una imagen en
+      inglés) si el agente trabaja en español: ese fue el origen de que
+      cambiaran nombres y no coincidieran los resultados.
+   2. El texto de cada ER debe coincidir con la columna related_er del
+      output del agente. La normalización de más abajo ya tolera las
+      diferencias de FORMATO (punto final, espacios, mayúsculas, acentos),
+      así que no hace falta que sea idéntico carácter a carácter.
+   3. Si el agente además REFORMULA un ER (redacción distinta, no solo
+      formato), agregá esa variante en ER_ALIASES. El panel de
+      diagnóstico (arriba de las pestañas) te dice cuáles hace falta.
+   ============================================================ */
+const STRATEGY = [
+  { pilar:"Acceso a Servicios Básicos para Poblaciones Vulnerables", objetivos:[
+    { obj:"Promover la equidad mediante la prestación de servicios básicos", ers:[
+      "Ampliar la inscripción al registro social",
+      "Mejorar el acceso y la calidad de los servicios de agua y saneamiento",
+      "Mejorar el acceso a la electricidad en áreas rurales",
+      "Apoyar la inclusión social de las personas con discapacidad (PcD)",
+      "Mejorar el acceso a servicios de salud esenciales en comunidades rurales e indígenas rezagadas",
+    ]},
+    { obj:"Promover la inclusión financiera", ers:[
+      "Aumentar el financiamiento brindado a las Micro, Pequeñas y Medianas Empresas (MIPYMES)",
+    ]},
+  ]},
+  { pilar:"Fortalecimiento de la Gestión Pública y Sostenibilidad Fiscal", objetivos:[
+    { obj:"Fortalecer las finanzas públicas y la sostenibilidad del sistema de pensiones", ers:[
+      "Reducir el incumplimiento tributario",
+      "Incrementar la recaudación de las cuotas a la seguridad social",
+    ]},
+    { obj:"Mejorar la eficiencia de la administración pública y la facilidad para hacer negocios", ers:[
+      "Incrementar la eficiencia del gasto a través de la implementación del Ecosistema Fiscal Inteligente (EFI)",
+      "Fortalecer la digitalización de los trámites gubernamentales",
+    ]},
+  ]},
+  { pilar:"Impulsar el Crecimiento Sostenible a través del Sector Privado y el Uso de Activos Estratégicos", objetivos:[
+    { obj:"Fortalecer la resiliencia de las cuencas hidrográficas, incluyendo el Canal de Panamá (Gestión de Cuencas Hidrográficas)", ers:[
+      "Mitigar el riesgo de inundaciones",
+      "Cuencas hidrográficas vulnerables al cambio climático que han desarrollado estrategias de adaptación",
+      "Mejorar la eficiencia y la conservación del agua",
+    ]},
+    { obj:"Apoyar inversiones estratégicas en infraestructura clave y áreas que fomenten el comercio", ers:[
+      "Mejorar el desempeño del sector logístico y el sector de transporte urbano",
+      "Profundizar la integración económica, aumentando los flujos de comercio internacional de bienes y servicios",
+    ]},
+    { obj:"Proteger el capital natural y cultural y ampliar el financiamiento climático", ers:[
+      "Mejorar la efectividad de la gestión de las áreas protegidas intervenidas",
+      "Aumentar el financiamiento climático movilizado por el Grupo BID",
+    ]},
+  ]},
+];
+
+/* ============================================================
+   NORMALIZACIÓN DE ER — capa fija, agnóstica de país e idioma.
+   Hace robusta la vinculación entre el related_er del agente y el ER
+   canónico de la estrategia: ignora punto final, espacios, mayúsculas
+   y acentos. NO tocar al cambiar de país.
+   ============================================================ */
+function _normKey(s){
+  return String(s||"")
+    .normalize("NFD").replace(/[\u0300-\u036f]/g,"")   // sin acentos
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g," ")                          // solo alfanumérico
+    .trim();
+}
+/* ER_ALIASES — ESPECÍFICO DE CADA PAÍS. Dejar VACÍO por defecto.
+   Solo se llena cuando el agente REFORMULA un ER (no por diferencias de
+   formato, que ya resuelve _normKey). Formato:
+     "texto de la variante que devuelve el agente": "ER canónico de STRATEGY",
+   El panel de diagnóstico indica qué cadenas agregar acá. */
+const ER_ALIASES = {
+  "Incrementar la eficiencia del gasto mediante EFI":"Incrementar la eficiencia del gasto a través de la implementación del Ecosistema Fiscal Inteligente (EFI)",
+  "Fortalecer la digitalización de trámites gubernamentales":"Fortalecer la digitalización de los trámites gubernamentales",
+};
+let _erCanonIndex=null;
+function _buildErCanonIndex(){
+  _erCanonIndex={};
+  STRATEGY.forEach(p=>p.objetivos.forEach(o=>o.ers.forEach(er=>{ _erCanonIndex[_normKey(er)]=er; })));
+  Object.keys(ER_ALIASES).forEach(k=>{ _erCanonIndex[_normKey(k)]=ER_ALIASES[k]; });
+}
+function canonicalER(text){
+  const s=String(text==null?"":text).trim();
+  if(s===""||s.toLowerCase()==="none") return "None";
+  if(!_erCanonIndex) _buildErCanonIndex();
+  return _erCanonIndex[_normKey(s)] || s;   // sin match -> se mantiene (aparece como no coincidente)
+}
+
+/* ============================================================
+   PARTE 2 — DATOS DEL OUTPUT DEL AGENTE (una fila por alineación OE→ER).
+   Reemplazar el contenido de ROWS con el output real.
+     op, op_type("A"/"B"), oe_id, oe(texto), er(related_er / "None"),
+     conn("YES"/"NO"), feas, align("Strong"/"Weak"/"None"), reasoning
+   El texto de "er" debe coincidir con un ER de STRATEGY para conectar.
+   ============================================================ */
+let ROWS = [
+  {op:"PN-G1007", op_type:"A", oe_id:"OE1", oe:"Support co-financing of health investments for malaria elimination", er:"Mejorar el acceso a servicios de salud esenciales en comunidades rurales e indígenas rezagadas", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective focuses on implementing health interventions in areas with high malaria incidence, which directly contributes to improving access to essential health services in underserved communities."},
+  {op:"PN-G1012", op_type:"A", oe_id:"OE1", oe:"Support electrification of Mi Bus fleet at El Chorrillo COE", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"High", align:"Strong", reasoning:"There is a direct causal linkage between fleet electrification and improved performance of the urban transport system"},
+  {op:"PN-G1012", op_type:"A", oe_id:"OE2", oe:"Improve quality and resilience of PT infrastructure through electric buses", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"High", align:"Strong", reasoning:"A more resilient and adequately equipped transport infrastructure enhances the reliability, efficiency, and quality of public transport services."},
+  {op:"PN-G1012", op_type:"A", oe_id:"OE3", oe:"Improve management capabilities for climate change mitigation and adaptation", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Enhancing climate change management capacity does not directly match any expected result in the strategy."},
+  {op:"PN-G1013", op_type:"A", oe_id:"OE1", oe:"Define and implement sustainability strategy for rural and indigenous W&S services", er:"Mejorar el acceso y la calidad de los servicios de agua y saneamiento", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective focuses on sustaining and improving water and sanitation services through structural improvements and management enhancements, which directly supports better access and quality."},
+  {op:"PN-G1013", op_type:"A", oe_id:"OE1", oe:"Define and implement sustainability strategy for rural and indigenous W&S services", er:"Mejorar la eficiencia y la conservación del agua", conn:"YES", feas:"Low", align:"Weak", reasoning:"The sustainability strategy includes measures to ensure efficient service provision, which aligns with improving water efficiency and conservation."},
+  {op:"PN-G1014", op_type:"A", oe_id:"OE1", oe:"Reduce water contamination and marine hypoxia risk in Parita Bay", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on reducing water contamination and marine hypoxia, which does not directly align with any expected result in the strategy."},
+  {op:"PN-J0001", op_type:"A", oe_id:"OE1", oe:"Develop management tools for education system using disaggregated data", er:"Fortalecer la digitalización de los trámites gubernamentales", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective involves digital transformation of MEDUCA's information systems, which directly relates to strengthening digitalization of government processes."},
+  {op:"PN-J0001", op_type:"A", oe_id:"OE2", oe:"Integrate quality performance metrics linked to migrant population", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on educational performance metrics for migrants, which does not directly connect to any expected result in the strategy."},
+  {op:"PN-J0001", op_type:"A", oe_id:"OE3", oe:"Reinforce pedagogical support model with multicultural approaches", er:"None", conn:"NO", feas:"", align:"None", reasoning:"This objective addresses pedagogical support and multicultural education, which does not align with any listed expected result."},
+  {op:"PN-J0001", op_type:"A", oe_id:"OE4", oe:"Ensure maintenance and sanitary equipment in schools for vulnerable populations", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on school maintenance and biosafety, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-L1107", op_type:"A", oe_id:"OE1", oe:"Improve border crossing operating efficiency", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective explicitly targets improving efficiency at border crossings, which is a key element of logistics sector performance."},
+  {op:"PN-L1107", op_type:"A", oe_id:"OE2", oe:"Optimize efficiency of customs multimodal management", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"High", align:"Strong", reasoning:"Optimizing customs multimodal management directly contributes to improving logistics sector performance."},
+  {op:"PN-L1107", op_type:"A", oe_id:"OE2", oe:"Optimize efficiency of customs multimodal management", er:"Profundizar la integración económica, aumentando los flujos de comercio internacional de bienes y servicios", conn:"YES", feas:"High", align:"Strong", reasoning:""},
+  {op:"PN-L1107", op_type:"A", oe_id:"OE3", oe:"Build institutional capacities to address victimization of vulnerable groups", er:"None", conn:"NO", feas:"", align:"None", reasoning:"This objective focuses on social protection at border crossings, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-L1107", op_type:"A", oe_id:"OE4", oe:"Improve perception of public service quality at border crossings", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Enhancing perception of service quality is not clearly connected to any expected result in the strategy."},
+  {op:"PN-L1107", op_type:"A", oe_id:"OE5", oe:"Promote orderly land-use management in border communities", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Land-use management near border crossings does not directly align with any expected result in the strategy."},
+  {op:"PN-L1109", op_type:"A", oe_id:"OE1", oe:"Reduce pollutant load in bay and rivers", er:"Mejorar el acceso y la calidad de los servicios de agua y saneamiento", conn:"YES", feas:"High", align:"Strong", reasoning:"Reducing pollutant load directly improves water quality, aligning with better access and quality of water and sanitation services."},
+  {op:"PN-L1109", op_type:"A", oe_id:"OE1", oe:"Reduce pollutant load in bay and rivers", er:"Mejorar la eficiencia y la conservación del agua", conn:"YES", feas:"Low", align:"Weak", reasoning:"Reducing pollution contributes indirectly to water conservation and efficiency, though it is not the primary focus."},
+  {op:"PN-L1109", op_type:"A", oe_id:"OE2", oe:"Increase flow of treated wastewater", er:"Mejorar el acceso y la calidad de los servicios de agua y saneamiento", conn:"YES", feas:"High", align:"Strong", reasoning:"Increasing treated wastewater flow directly supports improved sanitation service quality."},
+  {op:"PN-L1109", op_type:"A", oe_id:"OE3", oe:"Ensure system sustainability by building MINSA PCU capacity", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Institutional capacity building for system sustainability does not directly connect to any expected result in the strategy."},
+  {op:"PN-L1115", op_type:"A", oe_id:"OE1", oe:"Improve health and nutritional status and reduce maternal/infant mortality and NCDs through better health service coverage and quality", er:"Mejorar el acceso a servicios de salud esenciales en comunidades rurales e indígenas rezagadas", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective explicitly focuses on improving coverage and quality of health services, which directly supports better access to essential health services in underserved communities."},
+  {op:"PN-L1121", op_type:"A", oe_id:"OE1", oe:"Increase sewer and wastewater treatment coverage", er:"Mejorar el acceso y la calidad de los servicios de agua y saneamiento", conn:"YES", feas:"High", align:"Strong", reasoning:"Expanding sewer and wastewater treatment coverage directly improves access and quality of sanitation services."},
+  {op:"PN-L1121", op_type:"A", oe_id:"OE2", oe:"Build capacity for management and sustainability in the sector", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Institutional capacity building for sector management does not directly align with any expected result in the strategy."},
+  {op:"PN-L1121", op_type:"A", oe_id:"OE3", oe:"Promote proper sewer system operation through education", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Educational interventions for proper sewer system operation do not directly match any expected result in the strategy."},
+  {op:"PN-L1143", op_type:"A", oe_id:"OE1", oe:"Improve efficiency in resource allocation via digital transformation", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on digital transformation for education management, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-L1143", op_type:"A", oe_id:"OE2", oe:"Strengthen performance framework for education quality", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective addresses education quality frameworks, which are not covered by any expected result in the strategy."},
+  {op:"PN-L1143", op_type:"A", oe_id:"OE3", oe:"Implement comprehensive pedagogical support for low-performing schools", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Providing pedagogical support to schools does not align with any of the listed expected results."},
+  {op:"PN-L1143", op_type:"A", oe_id:"OE4", oe:"Ensure maintenance and equipment of four comprehensive schools", er:"None", conn:"NO", feas:"", align:"None", reasoning:"School maintenance and equipment are not connected to any expected result in the strategy."},
+  {op:"PN-L1146", op_type:"A", oe_id:"OE1", oe:"Increase access to cultural assets by rehabilitating heritage properties", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Rehabilitating cultural heritage properties does not directly relate to any expected result in the strategy."},
+  {op:"PN-L1146", op_type:"A", oe_id:"OE2", oe:"Preserve protected natural areas and improve their management", er:"Mejorar la efectividad de la gestión de las áreas protegidas intervenidas", conn:"YES", feas:"High", align:"Strong", reasoning:"This objective explicitly targets improving management of protected natural areas, which directly matches the ER on effectiveness of protected area management."},
+  {op:"PN-L1146", op_type:"A", oe_id:"OE3", oe:"Increase entrepreneurship linked to cultural and natural heritage", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Promoting entrepreneurship related to heritage does not directly connect to any expected result in the strategy."},
+  {op:"PN-L1148", op_type:"A", oe_id:"OE1", oe:"Improve IDAAN management and optimize water production/distribution", er:"Mejorar el acceso y la calidad de los servicios de agua y saneamiento", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective explicitly focuses on improving water service quality through management improvements and system optimization, directly matching the ER on water and sanitation services."},
+  {op:"PN-L1148", op_type:"A", oe_id:"OE1", oe:"Improve IDAAN management and optimize water production/distribution", er:"Mejorar la eficiencia y la conservación del agua", conn:"YES", feas:"High", align:"Strong", reasoning:""},
+  {op:"PN-L1150", op_type:"A", oe_id:"OE1", oe:"Prevent and mitigate flood risk in Juan Díaz watershed", er:"Mitigar el riesgo de inundaciones", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective explicitly focuses on flood prevention and mitigation, directly matching the expected result on mitigating flood risk."},
+  {op:"PN-L1150", op_type:"A", oe_id:"OE2", oe:"Improve quality and access to public spaces", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Improving public spaces does not connect directly to any expected result in the strategy."},
+  {op:"PN-L1150", op_type:"A", oe_id:"OE3", oe:"Strengthen water and land management capacity", er:"Cuencas hidrográficas vulnerables al cambio climático que han desarrollado estrategias de adaptación", conn:"YES", feas:"Low", align:"Weak", reasoning:"Strengthening management capacity could support adaptation strategies in vulnerable watersheds, but the link is indirect and limited."},
+  {op:"PN-L1153", op_type:"A", oe_id:"OE1", oe:"Create incentives for productive sector to train workers", er:"None", conn:"NO", feas:"", align:"None", reasoning:"This objective focuses on workforce training incentives, which does not directly connect to any expected result in the strategy."},
+  {op:"PN-L1153", op_type:"A", oe_id:"OE2", oe:"Promote institutional capacity-building for technical/vocational training providers", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Institutional strengthening for vocational training does not align with any listed expected result."},
+  {op:"PN-L1153", op_type:"A", oe_id:"OE3", oe:"Support implementation of information system on skills supply and demand", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Developing an information system for skills does not directly relate to any expected result in the strategy."},
+  {op:"PN-L1154", op_type:"A", oe_id:"OE1", oe:"Improve access to and quality of services, infrastructure, and urban management", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on urban services and infrastructure, which does not directly match any expected result in the strategy."},
+  {op:"PN-L1154", op_type:"A", oe_id:"OE2", oe:"Boost tourism development with infrastructure and community development", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective targets tourism development and community inclusion, which does not directly correspond to any listed expected result."},
+  {op:"PN-L1154", op_type:"A", oe_id:"OE3", oe:"Strengthen planning, management, and promotion of sustainable tourism cities", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective relates to governance and promotion of tourism, which is not covered by any expected result in the strategy."},
+  {op:"PN-L1155", op_type:"A", oe_id:"OE1", oe:"Promote expansion plans for access to sustainable energy", er:"Mejorar el acceso a la electricidad en áreas rurales", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective directly targets expanding access to sustainable electricity in rural areas, matching the ER on rural electricity access."},
+  {op:"PN-L1155", op_type:"A", oe_id:"OE2", oe:"Strengthen planning and management capacity of OER for rural electrification", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Institutional strengthening for planning and management does not directly connect to any expected result in the strategy."},
+  {op:"PN-L1160", op_type:"A", oe_id:"OE1", oe:"Strengthen inclusion for people with disabilities by improving accessibility and quality of health, care and social protection services", er:"Apoyar la inclusión social de las personas con discapacidad (PcD)", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective explicitly focuses on inclusion of people with disabilities, which directly matches the expected result on supporting their social inclusion."},
+  {op:"PN-L1161", op_type:"A", oe_id:"OE1", oe:"Increase tax revenue collections and lower taxpayers' compliance costs", er:"Reducir el incumplimiento tributario", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective directly targets reducing tax noncompliance through improved control and facilitation, supported by indicators on enforcement and compliance costs."},
+  {op:"PN-L1161", op_type:"A", oe_id:"OE1", oe:"Increase tax revenue collections and lower taxpayers' compliance costs", er:"None", conn:"NO", feas:"", align:"None", reasoning:"While the objective focuses on overall tax revenue, it could indirectly support social security collections, but this is not its primary aim."},
+  {op:"PN-L1166", op_type:"A", oe_id:"OE1", oe:"Increase farm profitability", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Improving farm profitability does not directly correspond to any expected result in the strategy."},
+  {op:"PN-L1166", op_type:"A", oe_id:"OE2", oe:"Improve farm resilience to shocks", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Enhancing resilience to shocks is not explicitly linked to any expected result in the strategy."},
+  {op:"PN-L1166", op_type:"A", oe_id:"OE3", oe:"Improve environmental sustainability of farms", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Improving environmental sustainability of farms does not directly match any expected result in the strategy."},
+  {op:"PN-L1170", op_type:"A", oe_id:"OE1", oe:"Reduce COVID-19 morbidity and mortality and mitigate indirect health effects", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on pandemic response and health outcomes, which do not directly align with any of the listed expected results in the strategy."},
+  {op:"PN-L1171", op_type:"A", oe_id:"OE1", oe:"Reduce interaction costs between citizens/companies and the State", er:"Fortalecer la digitalización de los trámites gubernamentales", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective focuses on reducing transaction costs through digitalization of government services, directly aligning with the ER on strengthening digitalization of government procedures."},
+  {op:"PN-L1172", op_type:"A", oe_id:"OE1", oe:"Implement Smart Tax Ecosystem to focus public resources", er:"Incrementar la eficiencia del gasto a través de la implementación del Ecosistema Fiscal Inteligente (EFI).", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective explicitly seeks to implement the Smart Tax Ecosystem, which directly matches the expected result of increasing spending efficiency through EFI."},
+  {op:"PN-L1174", op_type:"A", oe_id:"OE1", oe:"Creation of the first Guarantee Fund for MSMEs", er:"Aumentar el financiamiento brindado a las Micro, Pequeñas y Medianas Empresas (MIPYMES)", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective directly establishes a guarantee fund to increase financing for MSMEs, which matches the expected result."},
+  {op:"PN-L1174", op_type:"A", oe_id:"OE1", oe:"Creation of the first Guarantee Fund for MSMEs", er:"Aumentar el financiamiento climático movilizado por el Grupo BID", conn:"YES", feas:"Low", align:"Weak", reasoning:""},
+  {op:"PN-L1177", op_type:"A", oe_id:"OE1", oe:"Strengthen coverage of the National Registry of Beneficiaries (RENAB)", er:"Ampliar la inscripción al registro social", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective explicitly seeks to strengthen RENAB coverage, which directly aligns with expanding social registry enrollment."},
+  {op:"PN-L1177", op_type:"A", oe_id:"OE2", oe:"Increase social and productive inclusion of rural and indigenous women", er:"None", conn:"NO", feas:"", align:"None", reasoning:"This objective focuses on inclusion of rural and indigenous women, which does not directly match any expected result in the strategy."},
+  {op:"PN-L1177", op_type:"A", oe_id:"OE3", oe:"Improve coverage and quality of Early Childhood Development services", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Improving ECD services does not correspond to any of the listed expected results."},
+  {op:"PN-L1177", op_type:"A", oe_id:"OE4", oe:"Contribute to the expansion of a comprehensive care system", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Expanding a comprehensive care system is not directly related to any expected result in the strategy."},
+  {op:"PN-L1179", op_type:"A", oe_id:"OE1", oe:"Increase credit provision for productive and sustainable MSME investment", er:"Aumentar el financiamiento brindado a las Micro, Pequeñas y Medianas Empresas (MIPYMES)", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective explicitly seeks to increase credit for MSMEs, directly matching the expected result of increasing financing for MSMEs."},
+  {op:"PN-L1179", op_type:"A", oe_id:"OE1", oe:"Increase credit provision for productive and sustainable MSME investment", er:"Aumentar el financiamiento climático movilizado por el Grupo BID", conn:"YES", feas:"High", align:"Strong", reasoning:""},
+  {op:"PN-L1180", op_type:"A", oe_id:"OE1", oe:"Increase efficiency in judicial service management", er:"Fortalecer la digitalización de trámites gubernamentales", conn:"YES", feas:"High", align:"Strong", reasoning:"Improving efficiency in judicial services does not directly relate to any expected result in the strategy."},
+  {op:"PN-L1180", op_type:"A", oe_id:"OE2", oe:"Increase coverage of digital judicial services", er:"Fortalecer la digitalización de trámites gubernamentales", conn:"YES", feas:"High", align:"Strong", reasoning:"Expanding digital judicial services is not connected to any of the listed expected results."},
+  {op:"PN-L1180", op_type:"A", oe_id:"OE3", oe:"Increase transparency of judicial administration", er:"Fortalecer la digitalización de trámites gubernamentales", conn:"YES", feas:"High", align:"Strong", reasoning:"Enhancing transparency in judicial administration does not align with any expected result in the strategy."},
+  {op:"PN-L1183", op_type:"A", oe_id:"OE1", oe:"Increase research capacities focused on climate change and reducing gaps", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Building research capacity on climate change and gender/regional gaps does not directly match any expected result in the strategy."},
+  {op:"PN-L1183", op_type:"A", oe_id:"OE2", oe:"Strengthen innovation and start-up capacities of private sector", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Enhancing private sector innovation and entrepreneurship does not directly connect to any listed expected result."},
+  {op:"PN-L1183", op_type:"A", oe_id:"OE3", oe:"Increase and strengthen capacities of the National Science, Technology, and Innovation System", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Strengthening the national science and innovation system does not align with any of the expected results in the strategy."},
+  {op:"PN-L1185", op_type:"A", oe_id:"OE1", oe:"Support electrification of Mi Bus fleet at El Chorrillo COE", er:"Aumentar el financiamiento climático movilizado por el Grupo BID", conn:"YES", feas:"Low", align:"Weak", reasoning:"Electrifying the bus fleet does not directly relate to any expected result in the strategy."},
+  {op:"PN-L1185", op_type:"A", oe_id:"OE2", oe:"Improve quality and resilience of PT infrastructure through electric buses", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"Low", align:"Weak", reasoning:"Improving the quality and resilience of public transport infrastructure directly contributes to better performance of the urban transport sector."},
+  {op:"PN-L1185", op_type:"A", oe_id:"OE3", oe:"Improve climate change management capabilities of MiBus and MOP", er:"Mitigar el riesgo de inundaciones", conn:"YES", feas:"Low", align:"Weak", reasoning:"Building institutional capacity for climate change adaptation and mitigation is thematically related to adaptation strategies, though the link is indirect and limited to the transport sector."},
+  {op:"PN-L1193", op_type:"A", oe_id:"OE1", oe:"Strengthen financing of the IVM program", er:"Incrementar la recaudación de las cuotas a la seguridad social", conn:"YES", feas:"High", align:"Strong", reasoning:"Strengthening financing of the IVM program directly relates to increasing social security contributions, which is an expected result."},
+  {op:"PN-L1193", op_type:"A", oe_id:"OE2", oe:"Expand IVM coverage", er:"Ampliar la inscripción al registro social", conn:"YES", feas:"Low", align:"Weak", reasoning:"Expanding IVM coverage is related to increasing social registration, but the connection is indirect and limited."},
+  {op:"PN-L1193", op_type:"A", oe_id:"OE3", oe:"Improve adequacy of retirement benefits", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Improving benefit adequacy does not connect directly to any expected result in the strategy."},
+  {op:"PN-O0016", op_type:"A", oe_id:"OE1", oe:"Facilitate financing for drinking water and sanitation projects", er:"Mejorar el acceso y la calidad de los servicios de agua y saneamiento", conn:"YES", feas:"High", align:"Strong", reasoning:"The objective directly supports financing for water and sanitation projects, which is essential to improving access and quality of these services."},
+  {op:"PN-T1252", op_type:"B", oe_id:"OE1", oe:"Support implementation of gender equality policies to reduce gender inequality", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on gender equality and women's autonomy, which does not directly relate to any of the expected results listed in the strategy."},
+  {op:"PN-T1284", op_type:"B", oe_id:"OE1", oe:"Support Panama to improve efficiency and equity of spending and tax pressure", er:" Incrementar la eficiencia del gasto mediante EFI", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on fiscal efficiency and equity, which does not directly connect to any of the listed expected results."},
+  {op:"PN-T1292", op_type:"B", oe_id:"OE1", oe:"Technical support for policy measures to improve tourism competitiveness", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on supporting tourism policy measures, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-T1296", op_type:"B", oe_id:"OE1", oe:"Influence adolescent risk behaviors and promote protective factors for SRH", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on adolescent sexual and reproductive health, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-T1297", op_type:"B", oe_id:"OE1", oe:"Assess results of the Coverage Extension Strategy", er:"Mejorar el acceso a servicios de salud esenciales en comunidades rurales e indígenas rezagadas", conn:"YES", feas:"", align:"Weak", reasoning:"The evaluation focuses on CES outcomes for rural and Indigenous populations, directly informing improvements in access to essential health services."},
+  {op:"PN-T1297", op_type:"B", oe_id:"OE2", oe:"Support consolidation of innovations in service delivery", er:"Mejorar el acceso a servicios de salud esenciales en comunidades rurales e indígenas rezagadas", conn:"YES", feas:"", align:"Weak", reasoning:"Consolidating innovations in health service delivery for rural and Indigenous areas contributes to improving access to essential health services."},
+  {op:"PN-T1297", op_type:"B", oe_id:"OE3", oe:"Support design of new loan to enhance equity and efficiency in health system", er:"Mejorar el acceso a servicios de salud esenciales en comunidades rurales e indígenas rezagadas", conn:"YES", feas:"", align:"Weak", reasoning:"Designing a loan to improve equity and efficiency in the health system aligns with improving access to essential health services in underserved communities."},
+  {op:"PN-T1299", op_type:"B", oe_id:"OE1", oe:"Identify trade and investment opportunities and propose policy frameworks", er:"Profundizar la integración económica, aumentando los flujos de comercio internacional de bienes y servicios", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on trade and investment opportunities and policy proposals to integrate Panama into global and regional value chains, which directly supports economic integration and trade flows."},
+  {op:"PN-T1299", op_type:"B", oe_id:"OE1", oe:"Identify trade and investment opportunities and propose policy frameworks", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"", align:"Weak", reasoning:""},
+  {op:"PN-T1300", op_type:"B", oe_id:"OE1", oe:"Support institutional strengthening of SENACYT for research and innovation", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on institutional strengthening for research and innovation, which does not directly connect to any expected result in the strategy."},
+  {op:"PN-T1301", op_type:"B", oe_id:"OE1", oe:"Support fiscal consolidation and public/private investment", er:"Incrementar la eficiencia del gasto a través de la implementación del Ecosistema Fiscal Inteligente (EFI).", conn:"YES", feas:"", align:"Weak", reasoning:"The objective includes improving spending efficiency, supported by an indicator on efficiency and components on budget execution and digital modernization."},
+  {op:"PN-T1305", op_type:"B", oe_id:"OE1", oe:"Support Panama in designing a programmatic loan for a just, clean, and sustainable energy transition", er:"Aumentar el financiamiento climático movilizado por el Grupo BID.", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on designing a programmatic loan for energy transition, which does not directly connect to any expected result in the strategy."},
+  {op:"PN-T1306", op_type:"B", oe_id:"OE1", oe:"Support institutional strengthening for digital transformation", er:"Fortalecer la digitalización de los trámites gubernamentales", conn:"YES", feas:"", align:"Weak", reasoning:"The objective explicitly supports digital transformation of public administration, which directly relates to strengthening the digitalization of government procedures."},
+  {op:"PN-T1307", op_type:"B", oe_id:"OE1", oe:"Improve design of MITRADEL services and programs", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on improving employment services, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-T1307", op_type:"B", oe_id:"OE2", oe:"Identify good practices for public employment services", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective addresses employability and labor services, with no direct connection to the listed expected results."},
+  {op:"PN-T1308", op_type:"B", oe_id:"OE1", oe:"Diagnosis, studies, and conceptual design for sanitation project in Panama Canal Zone", er:"Mejorar el acceso y la calidad de los servicios de agua y saneamiento", conn:"YES", feas:"", align:"Weak", reasoning:"The TC prepares studies and designs for a sanitation project, which directly supports improving access and quality of water and sanitation services."},
+  {op:"PN-T1310", op_type:"B", oe_id:"OE1", oe:"Provide technical assistance to improve access and quality of water and sanitation services", er:"Mejorar el acceso y la calidad de los servicios de agua y saneamiento", conn:"YES", feas:"", align:"Weak", reasoning:"The TC directly supports improving access and quality of water and sanitation services through technical assistance to IDAAN."},
+  {op:"PN-T1311", op_type:"B", oe_id:"OE1", oe:"Support transformation of technical training in clean energy (electric mobility and distributed generation)", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on technical training for energy transition, which does not directly connect to any expected result in the strategy."},
+  {op:"PN-T1319", op_type:"B", oe_id:"OE1", oe:"Support implementation of social programs for inclusion of persons with disabilities", er:"Apoyar la inclusión social de las personas con discapacidad (PcD)", conn:"YES", feas:"", align:"Weak", reasoning:"The objective directly supports social inclusion programs for persons with disabilities, matching the ER focus."},
+  {op:"PN-T1322", op_type:"B", oe_id:"OE1", oe:"Support ITSE to improve knowledge on barriers to labor inclusion of youth and women", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on labor inclusion and gender equity, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-T1323", op_type:"B", oe_id:"OE1", oe:"Design institutionality for a care system with gender approach", er:"Apoyar la inclusión social de las personas con discapacidad (PcD).", conn:"YES", feas:"", align:"Weak", reasoning:"The care system includes personal assistance for people with disabilities, directly supporting their social inclusion."},
+  {op:"PN-T1323", op_type:"B", oe_id:"OE1", oe:"Design institutionality for a care system with gender approach", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Although the care system addresses gender and aging, there is no direct link to other expected results beyond inclusion of people with disabilities."},
+  {op:"PN-T1323", op_type:"B", oe_id:"OE2", oe:"Analyze aging and dependent care services with gender perspective", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The analysis of aging and care services does not directly map to any expected result in the strategy."},
+  {op:"PN-T1323", op_type:"B", oe_id:"OE3", oe:"Support impact evaluation of elderly care pilot and female labor participation", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Evaluating a pilot's impact on labor participation does not directly connect to any expected result in the strategy."},
+  {op:"PN-T1326", op_type:"B", oe_id:"OE1", oe:"Demonstrate feasibility of promoting distributed solar generation via subsidy redirection", er:"Mejorar el acceso a la electricidad en áreas rurales", conn:"YES", feas:"", align:"Weak", reasoning:"The objective supports distributed solar generation and subsidy redirection, which can improve electricity access in underserved rural areas."},
+  {op:"PN-T1326", op_type:"B", oe_id:"OE2", oe:"Develop a national solar microgrid program integrated into universal access plan", er:"Mejorar el acceso a la electricidad en áreas rurales", conn:"YES", feas:"", align:"Weak", reasoning:"The development of a national solar microgrid program directly contributes to improving electricity access in rural areas as part of the universal access plan."},
+  {op:"PN-T1327", op_type:"B", oe_id:"OE1", oe:"Increase sustainability of Panamanian agriculture through efficient and transparent information management", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on agricultural sustainability and information management, with no direct connection to any expected result in the strategy."},
+  {op:"PN-T1328", op_type:"B", oe_id:"OE1", oe:"Support ACP in designing and implementing water and sanitation projects in Canal basin", er:"Mejorar el acceso y la calidad de los servicios de agua y saneamiento", conn:"YES", feas:"", align:"Weak", reasoning:"The objective directly supports the design and implementation of water and sanitation projects, which aligns with improving access and quality of these services."},
+  {op:"PN-T1329", op_type:"B", oe_id:"OE1", oe:"Develop business models combining public and private resources for infrastructure financing", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"", align:"Weak", reasoning:"The objective supports financing models for logistics and transport infrastructure, which directly relates to improving the performance of these sectors."},
+  {op:"PN-T1329", op_type:"B", oe_id:"OE2", oe:"Design comprehensive mobility projects with electric fleets and resilient infrastructure", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on designing mobility projects with electric fleets and resilient infrastructure, which contributes to improving urban transport performance."},
+  {op:"PN-T1330", op_type:"B", oe_id:"OE1", oe:"Provide technical assistance to advance climate change and sustainability agenda", er:"Aumentar el financiamiento climático movilizado por el Grupo BID.", conn:"YES", feas:"", align:"Weak", reasoning:"The TC supports identifying gaps and actions for climate adaptation, which can contribute to developing adaptation strategies for vulnerable watersheds."},
+  {op:"PN-T1330", op_type:"B", oe_id:"OE1", oe:"Provide technical assistance to advance climate change and sustainability agenda", er:"Aumentar el financiamiento climático movilizado por el Grupo BID", conn:"YES", feas:"", align:"Weak", reasoning:"By operationalizing NDC commitments and strengthening MRV systems, the TC can facilitate mobilization of climate finance."},
+  {op:"PN-T1331", op_type:"B", oe_id:"OE1", oe:"Strengthen MIDES and Social Cabinet to capture and analyze gender/diversity data", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on institutional capacity for gender and diversity data, which does not directly connect to any expected result in the strategy."},
+  {op:"PN-T1331", op_type:"B", oe_id:"OE2", oe:"Mainstream differentiated approach in services and regulations for diverse populations", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective addresses equity in public services for diverse populations, but no expected result in the strategy explicitly relates to this area."},
+  {op:"PN-T1332", op_type:"B", oe_id:"OE1", oe:"Support technological transformation of National Migration Service for migrant registration and consular services", er:"Fortalecer la digitalización de los trámites gubernamentales", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on migration data management and consular services, which do not directly relate to any expected result in the strategy."},
+  {op:"PN-T1335", op_type:"B", oe_id:"OE1", oe:"Conduct feasibility studies and support tender for City of Justice PPP", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on feasibility studies and tender support for a judicial infrastructure PPP, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-T1338", op_type:"B", oe_id:"OE1", oe:"Support Panama to advance economic axis of PNDIPIP for future indigenous business and financial inclusion", er:"Aumentar el financiamiento brindado a las Micro, Pequeñas y Medianas Empresas (MIPYMES)", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on creating conditions for indigenous business development and financial inclusion, which directly relates to increasing financing for MIPYMES."},
+  {op:"PN-T1341", op_type:"B", oe_id:"OE1", oe:"Support execution of Universal Energy Access Program", er:"Mejorar el acceso a la electricidad en áreas rurales", conn:"YES", feas:"", align:"Weak", reasoning:"The objective directly supports implementing a program to universalize access to sustainable electrical service in rural areas, which aligns with improving rural electricity access."},
+  {op:"PN-T1341", op_type:"B", oe_id:"OE2", oe:"Support evaluation of Universal Energy Access Program", er:"Mejorar el acceso a la electricidad en áreas rurales", conn:"YES", feas:"", align:"Weak", reasoning:"Evaluating the Universal Energy Access Program contributes to ensuring its effectiveness in improving rural electricity access."},
+  {op:"PN-T1342", op_type:"B", oe_id:"OE1", oe:"Achieve timely execution of PIASI through technical assistance and training", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on supporting PIASI execution and institutional capacity, which does not directly connect to any expected result in the strategy."},
+  {op:"PN-T1342", op_type:"B", oe_id:"OE2", oe:"Deepen knowledge of the agricultural sector through studies", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Conducting studies to inform decision-making in agriculture does not directly align with any expected result in the strategy."},
+  {op:"PN-T1342", op_type:"B", oe_id:"OE3", oe:"Improve training for agricultural baccalaureate graduates", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Improving agricultural education for future professionals does not directly connect to any of the listed expected results."},
+  {op:"PN-T1343", op_type:"B", oe_id:"OE1", oe:"Facilitate adoption of inter-institutional and binational processes for efficient border crossings", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on improving operational efficiency at border crossings, which directly relates to enhancing logistics sector performance."},
+  {op:"PN-T1343", op_type:"B", oe_id:"OE2", oe:"Strengthen institutional capacities for equitable border requirements and best practices", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"", align:"Weak", reasoning:"Strengthening institutional capacity for border processes supports better logistics performance, aligning with the expected result."},
+  {op:"PN-T1343", op_type:"B", oe_id:"OE3", oe:"Accompany sustainable and orderly management in border communities", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective addresses community management around borders, which does not directly connect to any expected result in the strategy."},
+  {op:"PN-T1343", op_type:"B", oe_id:"OE1", oe:"Facilitate adoption of inter-institutional and binational processes for efficient border crossings", er:"Profundizar la integración económica, aumentando los flujos de comercio internacional de bienes y servicios", conn:"YES", feas:"", align:"Weak", reasoning:""},
+  {op:"PN-T1343", op_type:"B", oe_id:"OE2", oe:"Strengthen institutional capacities for equitable border requirements and best practices", er:"Profundizar la integración económica, aumentando los flujos de comercio internacional de bienes y servicios", conn:"YES", feas:"", align:"Weak", reasoning:""},
+  {op:"PN-T1344", op_type:"B", oe_id:"OE1", oe:"Support institutional framework and capacities for digital transformation", er:"Fortalecer la digitalización de los trámites gubernamentales", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on strengthening institutional and regulatory frameworks for digital transformation, which directly supports the expected result of digitalizing government procedures."},
+  {op:"PN-T1345", op_type:"B", oe_id:"OE1", oe:"Support improvements in national tax policy and administration", er:"Reducir el incumplimiento tributario", conn:"YES", feas:"", align:"Weak", reasoning:"The objective directly relates to improving tax policy and administration, which can reduce tax noncompliance."},
+  {op:"PN-T1345", op_type:"B", oe_id:"OE1", oe:"Support improvements in national tax policy and administration", er:"Incrementar la recaudación de las cuotas a la seguridad social", conn:"YES", feas:"", align:"Weak", reasoning:"Better tax administration can also support increased collection of social security contributions."},
+  {op:"PN-T1345", op_type:"B", oe_id:"OE2", oe:"Strengthen institutions in fiscal management", er:"Incrementar la eficiencia del gasto a través de la implementación del Ecosistema Fiscal Inteligente (EFI).", conn:"YES", feas:"", align:"Weak", reasoning:"Strengthening fiscal institutions aligns with improving spending efficiency through smart fiscal systems."},
+  {op:"PN-T1345", op_type:"B", oe_id:"OE3", oe:"Improve the effectiveness of public spending", er:"Incrementar la eficiencia del gasto a través de la implementación del Ecosistema Fiscal Inteligente (EFI).", conn:"YES", feas:"", align:"Weak", reasoning:"Improving spending effectiveness directly supports the expected result of increasing expenditure efficiency."},
+  {op:"PN-T1346", op_type:"B", oe_id:"OE1", oe:"Support institutional restructuring of urban mobility in MAPC", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Institutional restructuring of urban mobility does not directly connect to any expected result in the strategy."},
+  {op:"PN-T1346", op_type:"B", oe_id:"OE2", oe:"Strengthen transport demand management and optimize public bus system", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"", align:"Weak", reasoning:"This objective directly addresses optimization of the urban public transport system, which aligns with improving the performance of the urban transport sector."},
+  {op:"PN-T1346", op_type:"B", oe_id:"OE3", oe:"Improve institutional capacity on CC mitigation/adaptation, gender, and diversity", er:"Cuencas hidrográficas vulnerables al cambio climático que han desarrollado estrategias de adaptación", conn:"YES", feas:"", align:"Weak", reasoning:"The objective includes building institutional capacity for climate change mitigation and adaptation, which relates to developing adaptation strategies for climate-vulnerable areas."},
+  {op:"PN-T1347", op_type:"B", oe_id:"OE1", oe:"Support planning of Panama metro master network with updated mobility data", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on planning and data collection for metro network design, which does not directly connect to any expected result in the strategy."},
+  {op:"PN-T1348", op_type:"B", oe_id:"OE1", oe:"Promote improvements in transport logistics for export value chains", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"", align:"Weak", reasoning:"The objective explicitly focuses on improving transport logistics, which directly relates to enhancing the performance of the logistics and urban transport sector."},
+  {op:"PN-T1348", op_type:"B", oe_id:"OE2", oe:"Generate logistics capabilities in institutions for export value chains", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"", align:"Weak", reasoning:"Strengthening institutional logistics capabilities supports better performance in the logistics sector, aligning with the expected result."},
+  {op:"PN-T1348", op_type:"B", oe_id:"OE1", oe:"Promote improvements in transport logistics for export value chains", er:"Profundizar la integración económica, aumentando los flujos de comercio internacional de bienes y servicios", conn:"YES", feas:"", align:"Weak", reasoning:""},
+  {op:"PN-T1349", op_type:"B", oe_id:"OE1", oe:"Strengthen CGR's digital management capabilities", er:"Fortalecer la digitalización de los trámites gubernamentales", conn:"YES", feas:"", align:"Weak", reasoning:"The objective directly involves enhancing digital management capabilities, which aligns with strengthening the digitalization of government procedures."},
+  {op:"PN-T1349", op_type:"B", oe_id:"OE2", oe:"Support implementation of CGR's digital transformation agenda", er:"Fortalecer la digitalización de los trámites gubernamentales", conn:"YES", feas:"", align:"Weak", reasoning:"Supporting the digital transformation agenda of the Comptroller's Office contributes to the expected result of digitalizing government processes."},
+  {op:"PN-T1351", op_type:"B", oe_id:"OE1", oe:"Support ATAL pedagogical implementation and identify scalability challenges", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on literacy program implementation and scalability, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-T1351", op_type:"B", oe_id:"OE2", oe:"Adapt and implement fluency and monitoring technology-based solutions", er:"None", conn:"NO", feas:"", align:"None", reasoning:"This objective targets educational technology for literacy assessment, with no direct connection to the listed expected results."},
+  {op:"PN-T1351", op_type:"B", oe_id:"OE3", oe:"Evaluate ATAL implementation for replication", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective is about evaluation and replication of literacy programs, which does not align with any expected result in the strategy."},
+  {op:"PN-T1352", op_type:"B", oe_id:"OE1", oe:"Strengthen social protection via improved targeting and ECD services", er:"Ampliar la inscripción al registro social", conn:"YES", feas:"", align:"Weak", reasoning:"The objective includes improving identification and classification of vulnerable populations, which directly supports expanding social registry enrollment."},
+  {op:"PN-T1352", op_type:"B", oe_id:"OE1", oe:"Strengthen social protection via improved targeting and ECD services", er:"Apoyar la inclusión social de las personas con discapacidad (PcD)", conn:"YES", feas:"", align:"Weak", reasoning:"The objective involves culturally adapted early childhood development services, which can contribute to social inclusion of vulnerable groups including persons with disabilities."},
+  {op:"PN-T1353", op_type:"B", oe_id:"OE1", oe:"Support MOP with studies for drainage works and early warning system", er:"Mitigar el riesgo de inundaciones", conn:"YES", feas:"", align:"Weak", reasoning:"The objective involves preparing studies and systems to address flooding risks, which directly supports flood risk mitigation."},
+  {op:"PN-T1355", op_type:"B", oe_id:"OE1", oe:"Assist GoP in designing project to reduce coastal pollution in Parita Bay", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on preparing a project proposal for pollution reduction, which does not directly align with any expected result in the strategy."},
+  {op:"PN-T1356", op_type:"B", oe_id:"OE1", oe:"Strengthen cultural identity and promote youth participation through music and culture", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on cultural identity and youth participation, which does not directly connect to any expected result in the strategy."},
+  {op:"PN-T1357", op_type:"B", oe_id:"OE1", oe:"Deliver CP3P PPP training to public officials", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Training public officials on PPP certification does not directly relate to any expected result in the strategy."},
+  {op:"PN-T1357", op_type:"B", oe_id:"OE2", oe:"Support MOP on PPP projects and studies", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Providing technical support for PPP project preparation and studies does not connect to any of the listed expected results."},
+  {op:"PN-T1358", op_type:"B", oe_id:"OE1", oe:"Provide technical support for policy measures to improve tourism competitiveness", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on technical studies and support for tourism policy, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-T1359", op_type:"B", oe_id:"OE1", oe:"Validate AI tutoring impact on reading skills and ATAL adoption", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on testing AI tutoring for literacy and teacher adoption, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-T1360", op_type:"B", oe_id:"OE1", oe:"Improve patient management and monitoring through digital tools", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on digital health tools for patient management, which does not directly align with any expected result in the strategy."},
+  {op:"PN-T1360", op_type:"B", oe_id:"OE2", oe:"Improve management of health services and medical supplies for integration and joint procurement", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective addresses integration and procurement efficiency in health services, which does not directly match any expected result in the strategy."},
+  {op:"PN-T1361", op_type:"B", oe_id:"OE1", oe:"Support GoP in preparing pre-feasibility studies for solid waste management", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on solid waste management studies, which do not directly connect to any expected result in the strategy."},
+  {op:"PN-T1361", op_type:"B", oe_id:"OE2", oe:"Present Initial Technical Report to PPP Governing body for approval", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Submitting a technical report for PPP approval does not align with any of the listed expected results."},
+  {op:"PN-T1363", op_type:"B", oe_id:"OE1", oe:"Integrate climate change into territorial and sectoral planning", er:"Cuencas hidrográficas vulnerables al cambio climático que han desarrollado estrategias de adaptación", conn:"YES", feas:"", align:"Weak", reasoning:"The objective includes harmonizing regulations and building capacity for climate adaptation in territorial and sectoral planning, which supports strategies for vulnerable watersheds."},
+  {op:"PN-T1363", op_type:"B", oe_id:"OE1", oe:"Integrate climate change into territorial and sectoral planning", er:"Mitigar el riesgo de inundaciones", conn:"YES", feas:"", align:"Weak", reasoning:"By promoting resilient infrastructure and climate risk assessments, the objective contributes to mitigating flood risks associated with extreme climate events."},
+  {op:"PN-T1364", op_type:"B", oe_id:"OE1", oe:"Strengthen design capabilities for postal system modernization to promote e-commerce", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on postal system modernization for e-commerce, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-T1365", op_type:"B", oe_id:"OE1", oe:"Strengthen INDICASAT's capacity for commercialization and sustainability", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on institutional strengthening for technology transfer and commercialization, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-T1366", op_type:"B", oe_id:"OE1", oe:"Strengthen institutional capacities in innovation and microelectronics", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on semiconductor industry capacity and competitiveness, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-T1369", op_type:"B", oe_id:"OE1", oe:"Foster institutional capacity of Panama Guarantee Fund to increase MSME financing", er:"Aumentar el financiamiento brindado a las Micro, Pequeñas y Medianas Empresas (MIPYMES)", conn:"YES", feas:"", align:"Weak", reasoning:"The TC strengthens the Guarantee Fund and its technology platform to process more guarantees, directly supporting increased MSME financing."},
+  {op:"PN-T1370", op_type:"B", oe_id:"OE1", oe:"Identify gaps in human resources system and police careers", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on diagnosing HR gaps in the police force, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-T1370", op_type:"B", oe_id:"OE2", oe:"Develop proposals for digitalization of HR management", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective targets digitalization of police HR processes, which does not connect to any of the listed expected results."},
+  {op:"PN-T1371", op_type:"B", oe_id:"OE1", oe:"Strengthen CSS capacity for sustainability of IVM regime", er:"Incrementar la recaudación de las cuotas a la seguridad social", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on institutional capacity for social security sustainability, which does not directly connect to any expected result in the strategy."},
+  {op:"PN-T1373", op_type:"B", oe_id:"OE1", oe:"Strengthen institutional capacity to attract FDI and promote exports", er:"Profundizar la integración económica, aumentando los flujos de comercio internacional de bienes y servicios", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on FDI attraction and export promotion, which does not directly connect to any of the listed expected results."},
+  {op:"PN-T1376", op_type:"B", oe_id:"OE1", oe:"Support implementation of policy measures for a clean, fair, and inclusive energy transition", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on energy transition policies, which do not directly relate to any of the listed expected results."},
+  {op:"PN-T1377", op_type:"B", oe_id:"OE1", oe:"Reinforce MUPA's capacity for sustainable, climate-resilient partial plans", er:"Cuencas hidrográficas vulnerables al cambio climático que han desarrollado estrategias de adaptación", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on integrating climate resilience into territorial planning, which aligns with developing adaptation strategies for vulnerable watersheds."},
+  {op:"PN-T1377", op_type:"B", oe_id:"OE2", oe:"Design viable urban investment projects aligned with climate adaptation", er:"Cuencas hidrográficas vulnerables al cambio climático que han desarrollado estrategias de adaptación", conn:"YES", feas:"", align:"Weak", reasoning:"Designing urban projects that prioritize climate adaptation directly supports the development of adaptation strategies for vulnerable areas."},
+  {op:"PN-T1377", op_type:"B", oe_id:"OE1", oe:"Reinforce MUPA's capacity for sustainable, climate-resilient partial plans", er:"Mitigar el riesgo de inundaciones", conn:"YES", feas:"", align:"Weak", reasoning:""},
+  {op:"PN-T1377", op_type:"B", oe_id:"OE2", oe:"Design viable urban investment projects aligned with climate adaptation", er:"Mitigar el riesgo de inundaciones", conn:"YES", feas:"", align:"Weak", reasoning:""},
+  {op:"PN-T1381", op_type:"B", oe_id:"OE1", oe:"Support GoP with feasibility studies and PPP process for West Pan-American corridor", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on preparing a PPP road project and does not directly relate to any expected result in the strategy."},
+  {op:"PN-T1382", op_type:"B", oe_id:"OE1", oe:"Support design and implementation of an IDB guarantee for financing water projects", er:"Mejorar el acceso y la calidad de los servicios de agua y saneamiento", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on enabling financing for strategic water projects, which could contribute to improving access and quality of water services."},
+  {op:"PN-T1382", op_type:"B", oe_id:"OE2", oe:"Strengthen financial and legal aspects for structuring the guarantee", er:"Mejorar el acceso y la calidad de los servicios de agua y saneamiento", conn:"YES", feas:"", align:"Weak", reasoning:"Strengthening financial and legal structuring supports the guarantee mechanism, indirectly contributing to improved access and quality of water services."},
+  {op:"PN-T1383", op_type:"B", oe_id:"OE1", oe:"Strengthen Panama's institutional capacity in preparing PPP contracts", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The TC focuses on PPP contract preparation and certification training, which does not directly relate to any expected result in the strategy."},
+  {op:"PN-T1384", op_type:"B", oe_id:"OE1", oe:"Develop experimental evaluation of Cuidarte program", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective is limited to conducting an impact evaluation and does not directly contribute to any expected result in the strategy."},
+  {op:"PN-T1385", op_type:"B", oe_id:"OE1", oe:"Develop inputs for maternal and child care line and strengthen nutrition monitoring", er:"Mejorar el acceso a servicios de salud esenciales en comunidades rurales e indígenas rezagadas", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on maternal and child health and nutrition in rural and indigenous areas, directly contributing to improved access to essential health services."},
+  {op:"PN-T1385", op_type:"B", oe_id:"OE2", oe:"Strengthen care line for chronic diseases using AI for cervical cancer screening", er:"Mejorar el acceso a servicios de salud esenciales en comunidades rurales e indígenas rezagadas", conn:"YES", feas:"", align:"Weak", reasoning:"The objective addresses chronic disease management and cancer screening in rural and indigenous areas, aligning with improved access to essential health services."},
+  {op:"PN-T1387", op_type:"B", oe_id:"OE1", oe:"Legal and normative assessment of Teacher Statute", er:"None", conn:"NO", feas:"", align:"None", reasoning:"The objective focuses on legal and regulatory analysis of teacher statutes, which does not connect to any expected result in the strategy."},
+  {op:"PN-T1387", op_type:"B", oe_id:"OE2", oe:"Application of Optimal Functional Staffing instrument", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Applying a staffing instrument for teachers does not relate to any of the listed expected results."},
+  {op:"PN-T1387", op_type:"B", oe_id:"OE3", oe:"Review of teacher reform experiences and knowledge exchange", er:"None", conn:"NO", feas:"", align:"None", reasoning:"Reviewing regional teacher reform experiences does not align with any expected result in the strategy."},
+  {op:"PN-T1390", op_type:"B", oe_id:"OE1", oe:"Strengthen resilient planning systems for transport infrastructure", er:"Mejorar el desempeño del sector logístico y el sector de transporte urbano", conn:"YES", feas:"", align:"Weak", reasoning:"The objective focuses on planning and capacity for transport infrastructure, which does not directly connect to any expected result in the strategy."},
+];
+
+/* Normaliza el ER de cada fila embebida con el mismo criterio que usaba la carga por CSV.
+   Permite pegar el output del agente TAL CUAL en ROWS (sin limpiar punto final, acentos,
+   etc.): la canonicalización y el panel de diagnóstico se resuelven automáticamente. */
+ROWS = ROWS.map(r => Object.assign({}, r, { er: canonicalER(r.er) }));
+
+/* ====== Lógica de render ====== */
+const tip = d3.select("#tip");
+function showTip(html,ev){tip.html(html).style("opacity",1).style("left",(ev.clientX+14)+"px").style("top",(ev.clientY+14)+"px");}
+function hideTip(){tip.style("opacity",0);}
+function curve(x1,y1,x2,y2){const mx=(x1+x2)/2;return `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`;}
+
+// Índice ER -> {pilar, obj}
+const erIndex = {};
+STRATEGY.forEach(p => p.objetivos.forEach(o => o.ers.forEach(er => { erIndex[er] = {pilar:p.pilar, obj:o.obj}; })));
+
+// Stats
+function computeStats(){
+  const allOps=[...new Set(ROWS.map(r=>r.op))];
+  const oeAlin=[...new Set(ROWS.filter(r=>r.conn==="YES").map(r=>r.op+"|"+r.oe_id))];
+  const erAlin=[...new Set(ROWS.filter(r=>r.conn==="YES"&&r.er&&r.er!=="None").map(r=>r.er))];
+  document.getElementById("stats").innerHTML=`
+    <div class="stat"><div class="n">${allOps.length}</div><div class="l">Operaciones</div></div>
+    <div class="stat"><div class="n">${oeAlin.length}</div><div class="l">RE de operación alineados</div></div>
+    <div class="stat"><div class="n">${erAlin.length}</div><div class="l">ER de estrategia cubiertos</div></div>
+    <div class="stat"><div class="n">${STRATEGY.length}</div><div class="l">Pilares estratégicos</div></div>`;
+}
+computeStats();
+
+function drawSankey(svgId, rows){
+  const svg=d3.select(svgId); svg.selectAll("*").remove();
+  if(rows.length===0){ svg.attr("viewBox","0 0 1180 200"); svg.append("text").attr("x",590).attr("y",100).attr("text-anchor","middle").attr("fill","var(--muted)").attr("font-size",15).text("No hay operaciones de este tipo."); return; }
+
+  const ops=[...new Set(rows.map(r=>r.op))];
+  // OE alineados (los que tienen al menos una conexión YES) -> círculos
+  const oeAll=[]; rows.forEach(r=>{const k=r.op+"|"+r.oe_id; if(!oeAll.find(o=>o.key===k)) oeAll.push({key:k,op:r.op,oe_id:r.oe_id,oe:r.oe});});
+  const oeConnected = oeAll.filter(o => rows.some(r=>r.op===o.op&&r.oe_id===o.oe_id&&r.conn==="YES"));
+  // Operaciones que no tienen NINGÚN OE alineado -> se muestran solas en gris
+  const opsAlineadas = new Set(oeConnected.map(o=>o.op));
+
+  // ER presentes en los datos, ordenados por STRATEGY (pilar/obj)
+  const ersData = new Set(rows.filter(r=>r.conn==="YES"&&r.er&&r.er!=="None").map(r=>r.er));
+  // Estructura visible: solo pilares/objetivos/ERs que aparecen
+  const visPilares=[];
+  STRATEGY.forEach(p=>{
+    const objs=[];
+    p.objetivos.forEach(o=>{
+      const ers=o.ers.filter(er=>ersData.has(er));
+      if(ers.length) objs.push({obj:o.obj, ers});
+    });
+    if(objs.length) visPilares.push({pilar:p.pilar, objetivos:objs});
+  });
+
+  // Layout
+  const rowH=40, padTop=90, padBot=40, gapObj=16, gapPilar=30, pilarLabelH=26, objLabelH=0;
+  const colOps=115, colOE=360, colER=760, colObj=1080;
+  const wOps=150, wER=250, wObj=180, rCircle=13;
+
+  // Y de ER (agrupados por pilar/obj), y posición de objetivos
+  const yER={}; const objBox=[]; const pilarBox=[];
+  let cursor=padTop;
+  visPilares.forEach(p=>{
+    const pTop=cursor;
+    cursor+=pilarLabelH;
+    p.objetivos.forEach(o=>{
+      const oTop=cursor;
+      o.ers.forEach((er,i)=>{ yER[er]=cursor+rowH/2; cursor+=rowH; });
+      const oBot=cursor;
+      objBox.push({obj:o.obj, top:oTop, bot:oBot, yc:(oTop+oBot)/2, pilar:p.pilar});
+      cursor+=gapObj;
+    });
+    cursor+=gapPilar;
+    pilarBox.push({pilar:p.pilar, top:pTop, bot:cursor-gapPilar});
+  });
+  const erBlockH=cursor;
+
+  // Y de operaciones y OE (columna izquierda): agrupar OE bajo su operación
+  // Cada operación ocupa el alto de sus OE-círculos (o 1 si va sola en gris)
+  const opLayout=[]; let oy=padTop;
+  ops.forEach(op=>{
+    const oes=oeConnected.filter(o=>o.op===op);
+    const solaGris = !opsAlineadas.has(op);
+    const n = solaGris ? 1 : oes.length;
+    const blockTop=oy;
+    const circles=[];
+    if(!solaGris){
+      oes.forEach((o,i)=>{ circles.push({...o, y: oy + i*(rCircle*2+6) + rCircle}); });
+      oy += n*(rCircle*2+6) + 18;
+    } else {
+      oy += rowH + 10;
+    }
+    const blockBot=oy;
+    opLayout.push({op, solaGris, circles, yc:(blockTop+blockBot)/2 - (solaGris?0:0)});
+  });
+  const opsBlockH=oy;
+
+  const maxH=Math.max(erBlockH, opsBlockH, padTop) + padBot;
+  svg.attr("viewBox",`0 0 1180 ${maxH}`);
+
+  // Encabezados
+  svg.append("text").attr("class","colhead").attr("x",colOps).attr("y",58).attr("text-anchor","middle").text("Operaciones");
+  svg.append("text").attr("class","colhead").attr("x",colOE-40).attr("y",58).attr("text-anchor","middle").text("RE de la operación");
+  svg.append("text").attr("class","colhead").attr("x",colER).attr("y",58).attr("text-anchor","middle").text("RE de la estrategia");
+  svg.append("text").attr("class","colhead").attr("x",colObj).attr("y",58).attr("text-anchor","middle").text("Objetivo estratégico");
+
+  // Bandas de pilar (fondo blanco) alrededor de los ER
+  pilarBox.forEach(pb=>{
+    svg.append("rect").attr("x",colER-wER/2-14).attr("y",pb.top-4).attr("width",(colObj+wObj/2)-(colER-wER/2)+28).attr("height",pb.bot-pb.top+8).attr("rx",12).attr("fill","#ffffff").attr("opacity",0.65);
+    svg.append("text").attr("class","pilar-label").attr("x",colER-wER/2-6).attr("y",pb.top+16).attr("fill","var(--accent)").text("PILAR: "+pb.pilar.toUpperCase().slice(0,52));
+  });
+
+  const linkLayer=svg.append("g");
+  const allLinks=[];
+
+  // Links OE(círculo) -> ER
+  rows.forEach(r=>{
+    if(!r.er||r.er==="None"||r.conn!=="YES") return;
+    const key=r.op+"|"+r.oe_id;
+    // encontrar el círculo
+    let circle=null; opLayout.forEach(ol=>{ const c=ol.circles.find(c=>c.key===key); if(c) circle=c; });
+    if(!circle || yER[r.er]===undefined) return;
+    const strong=r.align==="Strong";
+    const col=strong?"#1f4f8a":"#7fb2e5";
+    const x1=colOE+8, y1=circle.y, x2=colER-wER/2, y2=yER[r.er];
+    const feasTxt=r.feas?`<br>Factibilidad: <b>${r.feas}</b>`:"";
+    const path=linkLayer.append("path").attr("class","link").attr("d",curve(x1,y1,x2,y2))
+      .attr("stroke",col).attr("stroke-width",strong?3:1.6).attr("stroke-dasharray",strong?null:"4,4").attr("opacity",0.78)
+      .attr("data-oe",key).attr("data-er",r.er);
+    path.on("mouseover",ev=>showTip(`<b>${r.oe}</b> → ${r.er}<br>Alineación: <b>${r.align||"—"}</b>${feasTxt}<br><span style='color:#c8cfdc'>${r.reasoning||""}</span>`,ev))
+      .on("mousemove",ev=>showTip(tip.html(),ev)).on("mouseout",hideTip);
+    allLinks.push({path,oe:key,er:r.er});
+  });
+
+  // Links ER -> Objetivo estratégico
+  objBox.forEach(ob=>{
+    STRATEGY.forEach(p=>p.objetivos.forEach(o=>{
+      if(o.obj!==ob.obj) return;
+      o.ers.forEach(er=>{ if(yER[er]===undefined) return;
+        const x1=colER+wER/2, y1=yER[er], x2=colObj-wObj/2, y2=ob.yc;
+        linkLayer.append("path").attr("class","link").attr("d",curve(x1,y1,x2,y2))
+          .attr("stroke","#c59dd4").attr("stroke-width",2).attr("opacity",0.5);
+      });
+    }));
+  });
+
+  // Nodos: operaciones + círculos OE
+  opLayout.forEach(ol=>{
+    const g=svg.append("g");
+    const opColor = ol.solaGris ? "#c9d2de" : "#1f4f8a";
+    g.append("rect").attr("class","node-rect").attr("x",colOps-wOps/2).attr("y",ol.yc-14).attr("width",wOps).attr("height",28).attr("rx",6)
+      .attr("fill",opColor).attr("opacity",ol.solaGris?0.8:0.92);
+    g.append("text").attr("class","node-label").attr("x",colOps).attr("y",ol.yc+4).attr("text-anchor","middle").style("fill",ol.solaGris?"#1a2238":"#ffffff").style("font-weight",700).text(ol.op);
+    // círculos OE
+    ol.circles.forEach(c=>{
+      const rel=rows.filter(r=>r.op===c.op&&r.oe_id===c.oe_id&&r.conn==="YES");
+      const anyStrong=rel.some(r=>r.align==="Strong");
+      const col=anyStrong?"#1f4f8a":"#7fb2e5";
+      // línea corta operación -> círculo
+      svg.append("path").attr("class","link").attr("d",curve(colOps+wOps/2, ol.yc, colOE-8, c.y)).attr("stroke",col).attr("stroke-width",2).attr("opacity",0.55);
+      const cg=svg.append("g");
+      cg.append("circle").attr("class","node-rect").attr("cx",colOE).attr("cy",c.y).attr("r",rCircle).attr("fill",col).attr("opacity",0.92);
+      cg.append("text").attr("class","oe-circle-label").attr("x",colOE).attr("y",c.y+3).attr("text-anchor","middle").text(c.oe_id.replace("OE","RE"));
+      cg.on("mouseover",ev=>{ showTip(`<b>${c.op} · ${c.oe_id.replace("OE","RE")}</b><br>${c.oe}`,ev); allLinks.forEach(l=>{ if(l.oe!==c.key) l.path.classed("dim",true); }); })
+        .on("mousemove",ev=>showTip(tip.html(),ev))
+        .on("mouseout",()=>{ hideTip(); allLinks.forEach(l=>l.path.classed("dim",false)); });
+    });
+  });
+
+  // Nodos ER
+  Object.keys(yER).forEach(er=>{
+    const g=svg.append("g");
+    g.append("rect").attr("class","node-rect").attr("x",colER-wER/2).attr("y",yER[er]-15).attr("width",wER).attr("height",30).attr("rx",6)
+      .attr("fill","#c59dd4").attr("opacity",0.44).attr("stroke","#1f4f8a").attr("stroke-width",1.2);
+    const label=er.length>46?er.slice(0,44)+"…":er;
+    g.append("text").attr("class","node-label").attr("x",colER-wER/2+8).attr("y",yER[er]+4).text(label);
+    g.on("mouseover",ev=>{ showTip(`<b>${er}</b>`,ev); allLinks.forEach(l=>{ if(l.er!==er) l.path.classed("dim",true); }); })
+     .on("mousemove",ev=>showTip(tip.html(),ev))
+     .on("mouseout",()=>{ hideTip(); allLinks.forEach(l=>l.path.classed("dim",false)); });
+  });
+
+  // Nodos Objetivo estratégico
+  objBox.forEach(ob=>{
+    const g=svg.append("g");
+    g.append("rect").attr("class","node-rect").attr("x",colObj-wObj/2).attr("y",ob.yc-22).attr("width",wObj).attr("height",44).attr("rx",6)
+      .attr("fill","#c4b799").attr("opacity",0.28);
+    const label=ob.obj.length>60?ob.obj.slice(0,58)+"…":ob.obj;
+    g.append("text").attr("class","node-label").attr("x",colObj-wObj/2+8).attr("y",ob.yc-2).attr("font-weight",600).text(label.slice(0,32));
+    if(label.length>32) g.append("text").attr("class","node-label").attr("x",colObj-wObj/2+8).attr("y",ob.yc+12).attr("font-weight",600).text(label.slice(32,64));
+    g.on("mouseover",ev=>showTip(`<b>Objetivo estratégico:</b><br>${ob.obj}`,ev)).on("mousemove",ev=>showTip(tip.html(),ev)).on("mouseout",hideTip);
+  });
+}
+
+let drawnB=false;
+function renderAll(){
+  computeStats();
+  drawSankey("#chart-A", ROWS.filter(r=>r.op_type==="A"));
+  drawnB=false;
+  // si la pestaña B está activa, redibujar
+  if(document.getElementById("tab-B").classList.contains("active")){ drawSankey("#chart-B", ROWS.filter(r=>r.op_type==="B")); drawnB=true; }
+  buildTable();
+  buildResumen();
+  buildNoAlineadas();
+  buildDiag();
+  buildAgregada();
+}
+drawSankey("#chart-A", ROWS.filter(r=>r.op_type==="A"));
+
+// Tabla
+function buildTable(){
+  let rows="";
+  const sorted=ROWS.slice().sort((a,b)=>a.op.localeCompare(b.op)||a.oe_id.localeCompare(b.oe_id));
+  sorted.forEach(r=>{
+    const badge=r.align==="Strong"?'<span class="badge strong">Strong</span>':r.align==="Weak"?'<span class="badge weak">Weak</span>':'<span class="badge none">None</span>';
+    const meta=r.er&&r.er!=="None"&&erIndex[r.er]?erIndex[r.er].pilar:"—";
+    rows+=`<tr><td class="col-op">${r.op}</td><td class="col-num">${r.op_type}</td><td>${r.oe_id.replace("OE","RE")}</td><td>${r.oe||""}</td><td>${r.er||"None"}</td><td>${meta}</td><td class="col-num">${r.conn}</td><td class="col-num">${r.feas||"—"}</td><td>${badge}</td><td>${r.reasoning||""}</td></tr>`;
+  });
+  document.getElementById("align-table-wrap").innerHTML=`<table class="align-table"><thead><tr>
+    <th>Operación</th><th>Tipo</th><th>RE oper.</th><th>Descripción RE</th><th>ER estrategia</th><th>Pilar</th><th>Conex.</th><th>Factib.</th><th>Alineación</th><th>Justificación</th>
+  </tr></thead><tbody>${rows}</tbody></table>`;
+}
+buildTable();
+
+/* ====== TABLA RESUMEN por ER (fuerte/débil/total + códigos), A y B por separado ====== */
+function resumenData(){
+  const allER=[];
+  STRATEGY.forEach(p=>p.objetivos.forEach(o=>o.ers.forEach(er=>allER.push({er, pilar:p.pilar}))));
+  return allER.map(({er,pilar})=>{
+    const filas=ROWS.filter(r=>r.conn==="YES"&&r.er===er);
+    function agg(tipo){
+      const strong=[...new Set(filas.filter(r=>r.op_type===tipo&&r.align==="Strong").map(r=>r.op))];
+      const weak=[...new Set(filas.filter(r=>r.op_type===tipo&&r.align==="Weak").map(r=>r.op))];
+      return {strong, weak};
+    }
+    return {er, pilar, A:agg("A"), B:agg("B")};
+  });
+}
+
+function buildResumen(){
+  const data=resumenData();
+  let rows=""; let currentPilar=null;
+  data.forEach(d=>{
+    if(d.pilar!==currentPilar){ currentPilar=d.pilar; rows+=`<tr class="pilar-row"><td colspan="7">${d.pilar}</td></tr>`; }
+    const aS=d.A.strong.length, aW=d.A.weak.length;
+    const bT=d.B.strong.length+d.B.weak.length;
+    const codesA=[...d.A.strong, ...d.A.weak].join(", ");
+    const codesB=[...d.B.strong, ...d.B.weak].join(", ");
+    rows+=`<tr>
+      <td class="er-cell">${d.er}</td>
+      <td class="col-num">${aS}</td><td class="col-num">${aW}</td><td class="col-num">${aS+aW}</td>
+      <td class="op-codes">${codesA||"—"}</td>
+      <td class="col-num">${bT}</td>
+      <td class="op-codes">${codesB||"—"}</td>
+    </tr>`;
+  });
+  document.getElementById("resumen-table-wrap").innerHTML=`
+    <table class="align-table resumen-table">
+      <thead>
+        <tr><th rowspan="2">Resultado Esperado (estrategia)</th>
+          <th colspan="4" style="text-align:center;">Operaciones</th>
+          <th colspan="2" style="text-align:center;">Cooperaciones Técnicas </th></tr>
+        <tr><th>Fuerte</th><th>Débil</th><th>Total</th><th>Operaciones </th>
+          <th>Total</th><th>Cooperaciones </th></tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+}
+
+/* ====== DIAGNÓSTICO: related_er (conn=YES) que NO coinciden con la estrategia ======
+   Red de seguridad al cambiar de país o al correr de nuevo el agente. Lista las
+   cadenas que quedaron sin vincular para corregirlas en el agente o sumarlas a
+   ER_ALIASES. (Se evalúa después de canonicalER, así que solo marca lo que la
+   normalización no pudo resolver: reformulaciones reales, no diferencias de formato.) */
+function erDiagnostic(){
+  const stratSet=new Set();
+  STRATEGY.forEach(p=>p.objetivos.forEach(o=>o.ers.forEach(er=>stratSet.add(er))));
+  const misses={};
+  ROWS.forEach(r=>{
+    if(r.conn==="YES" && r.er && r.er!=="None" && !stratSet.has(r.er)){
+      (misses[r.er]=misses[r.er]||new Set()).add(r.op);
+    }
+  });
+  return Object.keys(misses).sort().map(er=>({er, ops:[...misses[er]].sort()}));
+}
+function buildDiag(){
+  const d=erDiagnostic();
+  if(d.length===0){
+    console.info("[diagnóstico ER] ✓ Todos los related_er con conexión coinciden con un ER de la estrategia.");
+    return;
+  }
+  console.warn("[diagnóstico ER] ⚠ "+d.length+" texto(s) de related_er sin coincidencia con la estrategia (quedaron SIN vincular). Corregir la redacción en el agente o agregar la variante a ER_ALIASES:");
+  d.forEach(x=>console.warn('  • "'+x.er+'"  ('+x.ops.length+' oper.: '+x.ops.join(", ")+')'));
+}
+
+/* ====== Operaciones SIN alineación (ninguna fila con conn=YES) ====== */
+function noAlineadasData(){
+  const allOps=[...new Set(ROWS.map(r=>r.op))];
+  const opType={}; ROWS.forEach(r=>{ opType[r.op]=r.op_type; });
+  const alineadas=new Set(ROWS.filter(r=>r.conn==="YES").map(r=>r.op));
+  const sin=allOps.filter(op=>!alineadas.has(op));
+  return { A:sin.filter(op=>opType[op]==="A").sort(), B:sin.filter(op=>opType[op]==="B").sort() };
+}
+function buildNoAlineadas(){
+  const {A,B}=noAlineadasData();
+  const fila=(tipo,codes)=>`<tr>
+      <td>${tipo}</td><td class="col-num">${codes.length}</td><td class="op-codes">${codes.join(", ")||"—"}</td>
+    </tr>`;
+  document.getElementById("noalin-table-wrap").innerHTML=`
+    <table class="align-table resumen-table">
+      <thead><tr><th>Tipo de operación</th><th>Cantidad</th><th>Operaciones (códigos)</th></tr></thead>
+      <tbody>
+        ${fila("Operaciones (préstamos, garantías, grants)",A)}
+        ${fila("Cooperaciones Técnicas",B)}
+        <tr class="pilar-row"><td>Total sin alineación</td><td class="col-num">${A.length+B.length}</td><td></td></tr>
+      </tbody>
+    </table>`;
+}
+
+function descargarResumenCSV(){
+  const data=resumenData();
+  let csv="Pilar,Resultado Esperado,A_Fuerte,A_Debil,A_Total,Operaciones_A,B_Total,Cooperaciones_B\n";
+  data.forEach(d=>{
+    const q=s=>'"'+String(s).replace(/"/g,'""')+'"';
+    csv+=[q(d.pilar),q(d.er),d.A.strong.length,d.A.weak.length,d.A.strong.length+d.A.weak.length,
+          q([...d.A.strong,...d.A.weak].join(", ")),
+          d.B.strong.length+d.B.weak.length,
+          q([...d.B.strong,...d.B.weak].join(", "))].join(",")+"\n";
+  });
+  bajarCSV(csv,"resumen_alineacion.csv","copystatus");
+}
+
+function bajarCSV(csv,nombre,statusId){
+  const blob=new Blob(["\ufeff"+csv],{type:"text/csv;charset=utf-8;"});
+  const a=document.createElement("a"); a.href=URL.createObjectURL(blob);
+  a.download=nombre; a.click();
+  if(statusId) document.getElementById(statusId).textContent="✓ CSV descargado.";
+}
+
+// Copiar cualquier tabla al portapapeles (para Excel)
+function copiarTabla(selector, statusId){
+  const tabla=document.querySelector(selector);
+  if(!tabla) return;
+  const range=document.createRange(); range.selectNode(tabla);
+  const sel=window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+  try{ document.execCommand("copy"); if(statusId) document.getElementById(statusId).textContent="✓ Tabla copiada — pegala en Excel."; }
+  catch(e){ if(statusId) document.getElementById(statusId).textContent="Seleccioná la tabla y copiá manualmente."; }
+  sel.removeAllRanges();
+}
+function copiarResumen(){ copiarTabla("#resumen-table-wrap table","copystatus"); }
+
+/* ====== TAB ALINEACIÓN AGREGADA — rating por ER (solo operaciones A) ====== */
+function agregadaData(){
+  // Para cada ER: contar operaciones A alineadas fuertes y débiles.
+  // Regla contable: Fuerte si strong >= 51% de alineadas; Débil si predomina weak; Sin cobertura si 0.
+  const allER=[];
+  STRATEGY.forEach(p=>p.objetivos.forEach(o=>o.ers.forEach(er=>allER.push({er, pilar:p.pilar}))));
+  return allER.map(({er,pilar})=>{
+    const filas=ROWS.filter(r=>r.conn==="YES"&&r.er===er&&r.op_type==="A");
+    const strong=[...new Set(filas.filter(r=>r.align==="Strong").map(r=>r.op))];
+    const weak=[...new Set(filas.filter(r=>r.align==="Weak").map(r=>r.op))];
+    const total=[...new Set([...strong,...weak])].length;
+    let rating="Sin cobertura";
+    if(total>0){
+      const pctStrong = strong.length/total;
+      rating = (pctStrong>=0.51) ? "Fuerte" : "Débil";
+    }
+    return {er, pilar, nStrong:strong.length, nWeak:weak.length, total, rating};
+  });
+}
+function buildAgregada(){
+  const data=agregadaData();
+  let rows=""; let currentPilar=null;
+  data.forEach(d=>{
+    if(d.pilar!==currentPilar){ currentPilar=d.pilar; rows+=`<tr class="pilar-row"><td colspan="5">${d.pilar}</td></tr>`; }
+    const badge = d.rating==="Fuerte" ? '<span class="badge strong">Fuerte</span>'
+               : d.rating==="Débil" ? '<span class="badge weak">Débil</span>'
+               : '<span class="badge none">Sin cobertura</span>';
+    rows+=`<tr>
+      <td class="er-cell">${d.er}</td>
+      <td class="col-num">${d.nStrong}</td>
+      <td class="col-num">${d.nWeak}</td>
+      <td class="col-num">${d.total}</td>
+      <td>${badge}</td>
+    </tr>`;
+  });
+  document.getElementById("agregada-table-wrap").innerHTML=`
+    <table class="align-table resumen-table">
+      <thead><tr>
+        <th>Resultado Esperado (estrategia)</th>
+        <th>Ops. fuertes</th><th>Ops. débiles</th><th>Total alineadas</th>
+        <th>Calificación del ER</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+}
+function descargarAgregadaCSV(){
+  const data=agregadaData();
+  let csv="Pilar,Resultado Esperado,Ops_Fuertes,Ops_Debiles,Total_Alineadas,Calificacion_ER\n";
+  data.forEach(d=>{
+    const q=s=>'"'+String(s).replace(/"/g,'""')+'"';
+    csv+=[q(d.pilar),q(d.er),d.nStrong,d.nWeak,d.total,q(d.rating)].join(",")+"\n";
+  });
+  bajarCSV(csv,"alineacion_agregada.csv","copystatus2");
+}
+buildResumen();
+buildNoAlineadas();
+buildDiag();
+buildAgregada();
+
+function switchTab(name){
+  document.querySelectorAll(".tab").forEach(t=>t.classList.toggle("active",t.dataset.tab===name));
+  document.querySelectorAll(".tab-content").forEach(c=>c.classList.remove("active"));
+  document.getElementById("tab-"+name).classList.add("active");
+  document.getElementById("legend").style.display=(name==="tabla"||name==="resumen"||name==="agregada")?"none":"flex";
+  if(name==="B"&&!drawnB){ drawSankey("#chart-B", ROWS.filter(r=>r.op_type==="B")); drawnB=true; }
+}
+
+/* ============================================================
+   CARGA DE CSV — el usuario sube el output del agente y se redibuja.
+   Columnas esperadas: project,oe_id,oe_text,er_slot,logical_connection,
+                       related_er,feasibility,alignment,reasoning
+   ============================================================ */
+function parseCSV(text){
+  // Parser que respeta comillas dobles y saltos internos
+  const rows=[]; let i=0, field='', row=[], inQ=false;
+  text=text.replace(/\r\n/g,'\n').replace(/\r/g,'\n');
+  while(i<text.length){
+    const c=text[i];
+    if(inQ){
+      if(c==='"'){ if(text[i+1]==='"'){ field+='"'; i+=2; continue; } inQ=false; i++; continue; }
+      field+=c; i++; continue;
+    } else {
+      if(c==='"'){ inQ=true; i++; continue; }
+      if(c===','){ row.push(field); field=''; i++; continue; }
+      if(c==='\n'){ row.push(field); rows.push(row); row=[]; field=''; i++; continue; }
+      field+=c; i++; continue;
+    }
+  }
+  if(field.length||row.length){ row.push(field); rows.push(row); }
+  return rows.filter(r=>r.length>1 || (r.length===1 && r[0].trim()!==''));
+}
+
+function inferType(op){ return /-T/i.test(op)?"B":"A"; }
+
+function csvToRows(text){
+  const parsed=parseCSV(text);
+  if(parsed.length<2) return [];
+  const header=parsed[0].map(h=>h.trim().toLowerCase());
+  const idx=name=>header.indexOf(name);
+  const iProj=idx("project"), iOe=idx("oe_id"), iOeT=idx("oe_text"),
+        iConn=idx("logical_connection"), iEr=idx("related_er"),
+        iFeas=idx("feasibility"), iAlign=idx("alignment"), iReason=idx("reasoning");
+  const out=[];
+  for(let k=1;k<parsed.length;k++){
+    const r=parsed[k]; if(!r[iProj]||r[iProj].trim()==='') continue;
+    const op=r[iProj].trim();
+    const conn=(r[iConn]||"").trim().toUpperCase();
+    let align=(iAlign>=0?r[iAlign]:"").trim();
+    // normalizar capitalización
+    const capital=s=>s?s.charAt(0).toUpperCase()+s.slice(1).toLowerCase():s;
+    align=capital(align);
+    let feas=capital((iFeas>=0?r[iFeas]:"").trim());
+    // TC sin alignment pero con conexión -> Weak
+    if(conn==="YES" && (!align||align==="")) align="Weak";
+    if(conn==="NO") align="None";
+    out.push({
+      op, op_type:inferType(op),
+      oe_id:(r[iOe]||"OE1").trim(),
+      oe:(iOeT>=0?r[iOeT]:"").trim(),
+      er:canonicalER(iEr>=0?r[iEr]:"None"),
+      conn:conn||"NO",
+      feas, align,
+      reasoning:(iReason>=0?r[iReason]:"").trim()
+    });
+  }
+  return out;
+}
+
+/* (Carga por CSV desactivada: los datos se embeben directamente en ROWS.) */
+
+</script>
+</body>
+</html>
